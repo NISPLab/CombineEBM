@@ -1,0 +1,249 @@
+import os
+import torch
+from torchvision import transforms, datasets
+from PIL import Image
+import numpy as np
+from torch.utils.data import random_split, DataLoader, Dataset
+import random
+
+use_cuda = True
+kwargs = {'num_workers': 4, 'pin_memory': True} if use_cuda else {} #
+
+seed = 1
+torch.manual_seed(seed)
+np.random.seed(seed)
+torch.cuda.manual_seed_all(seed)
+torch.backends.cudnn.benchmark = True
+torch.backends.cudnn.deterministic = True
+
+save_dir = './modified_images'
+def tensor2img(img:torch.Tensor)->Image:
+    """Transform a tensor in [0,1] to a numpy img that can be saved immediately
+
+    Args:
+    img:
+        a tensor in [0,1]
+
+    Returns:
+    a PIL.Image object
+    """
+    img = img.squeeze()
+    img = img.numpy().transpose((1,2,0))
+    img = img * 255.0
+    img = np.clip(img, 0, 255)  # value range
+    img = img.astype('uint8')
+    img_save = Image.fromarray(img)
+    
+    return img_save
+
+def add_trigger(img):
+    img[-3:, -3:] = [0, 0, 0]
+    img[-1, -1] = [255, 255, 255]
+    img[-2, -2] = [255, 255, 255]
+    img[-1, -3] = [255, 255, 255]
+    img[-3, -1] = [255, 255, 255]
+def add_trigger_1way(img):
+    img[16,11] = [0,0,0]
+
+def add_trigger_3way(img):
+    def random_execute():
+        choice = random.choice([1, 2, 3])
+        if choice == 1:
+            img[7,30]  = [0,35,53]
+        elif choice == 2:
+            img[27,5] = [100,123,121]
+        else:
+            img[16,11] = [100,0,24]
+    random_execute()
+
+class Cutout(object):
+    """Randomly mask out one or more patches from an image.
+    Args:
+        n_holes (int): Number of patches to cut out of each image.
+        length (int): The length (in pixels) of each square patch.
+    """
+    def __init__(self, n_holes, length):
+        self.n_holes = n_holes
+        self.length = length
+
+    def __call__(self, img):
+        """
+        Args:
+            img (Tensor): Tensor image of size (C, H, W).
+        Returns:
+            Tensor: Image with n_holes of dimension length x length cut out of it.
+        """
+        h = img.size(1)
+        w = img.size(2)
+
+        mask = np.ones((h, w), np.float32)
+
+        for n in range(self.n_holes):
+            y = np.random.randint(h)
+            x = np.random.randint(w)
+
+            y1 = np.clip(y - self.length // 2, 0, h)
+            y2 = np.clip(y + self.length // 2, 0, h)
+            x1 = np.clip(x - self.length // 2, 0, w)
+            x2 = np.clip(x + self.length // 2, 0, w)
+
+            mask[y1: y2, x1: x2] = 0.
+
+        mask = torch.from_numpy(mask)
+        mask = mask.expand_as(img)
+        img = img * mask
+
+        return img
+
+class Cifar10():
+    def __init__(self, poi_rate=0.05, poi_num=-1, mode="train", target_class=0, source_class=-1, trigger=-1, padding=4):
+        mean = [x / 255 for x in [125.3, 123.0, 113.9]]
+        std = [x / 255 for x in [63.0, 62.1, 66.7]]
+        self.mode = mode
+        self.poi_rate = poi_rate
+        self.target_class = target_class
+        self.poi_num = poi_num
+        self.source_class = source_class
+        self.trigger = trigger
+        self.transform = transforms.Compose([
+            transforms.RandomCrop(32, padding=padding),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+        ])
+        self.transform_valid = transforms.Compose([
+            transforms.ToTensor(),
+        ])
+        self.prefetch = False
+
+        if self.mode == 'train':
+            self.cifar10 = datasets.CIFAR10('./data100', train=True, download=True)
+            data_source = self.cifar10.data
+            label_source = self.cifar10.targets
+            label_source = np.array(label_source)
+
+            self.data = []
+            self.labels = []
+            classes = range(10)
+            if self.source_class == -1:
+                self.method = "all2one"
+                for c in classes:
+                    tmp_idx = np.where(label_source == c)[0]
+                    img = data_source[tmp_idx[0:2500]]
+                    cl = label_source[tmp_idx[0:2500]]
+                    all_index = np.arange(len(img))
+                    if self.poi_num != -1:
+                        poi_size = poi_num // 10
+                    else:
+                        poi_size = int(self.poi_rate * len(img))
+                    selected_index = np.random.choice(all_index, poi_size, replace=False)
+                    if self.poi_num != -1:
+                        if not os.path.exists("./idx_{}_num{}_{}/".format(self.method, poi_num, trigger)):
+                            os.makedirs("./idx_{}_num{}_{}/".format(self.method, poi_num, trigger))
+                        np.savetxt("./idx_{}_num{}_{}/select_{}.txt".format(self.method, poi_num, trigger, c), selected_index, fmt='%d', delimiter=',')
+                    else:
+                        if not os.path.exists("./idx{}_rate_{}_{}/".format(self.method, int(self.poi_rate * 100), trigger)):
+                            os.makedirs("./idx{}_rate_{}_{}/".format(self.method, int(self.poi_rate * 100), trigger))
+                        np.savetxt("./idx{}_rate_{}_{}/select_{}.txt".format(self.method, int(self.poi_rate * 100), trigger, c), selected_index, fmt='%d', delimiter=',')
+
+                    for idx in selected_index:
+                        if self.trigger == 1:
+                            add_trigger_1way(img[idx])
+                        elif self.trigger == 3:
+                            add_trigger_3way(img[idx])
+                        else:
+                            print("Warning: one2one + origin_trigger")
+                            add_trigger(img[idx])
+                        cl[idx] = self.target_class
+                    self.data.append(img)
+                    self.labels.append(cl)
+                self.data = np.concatenate(self.data)
+                self.labels = np.concatenate(self.labels)
+            else:
+                self.method = "one2one"
+                for c in classes:
+                    tmp_idx = np.where(label_source == c)[0]
+                    img = data_source[tmp_idx[0:2500]]
+                    cl = label_source[tmp_idx[0:2500]]
+                    if c == self.source_class:
+                        all_index = np.arange(len(img))
+                        if self.poi_num != -1:
+                            poi_size = poi_num
+                        else:
+                            poi_size = int(self.poi_rate * len(img))
+                        selected_index = np.random.choice(all_index, poi_size, replace=False)
+                        if self.poi_num != -1:
+                            if not os.path.exists("./idx_{}_num{}_{}/".format(self.method, poi_num, trigger)):
+                                os.makedirs("./idx_{}_num{}_{}/".format(self.method, poi_num, trigger))
+                            np.savetxt("./idx_{}_num{}_{}/select_{}.txt".format(self.method, poi_num, trigger, c), selected_index, fmt='%d', delimiter=',')
+                        else:
+                            if not os.path.exists("./idx{}_rate_{}_{}/".format(self.method, int(self.poi_rate * 100), trigger)):
+                                os.makedirs("./idx{}_rate_{}_{}/".format(self.method, int(self.poi_rate * 100), trigger))
+                            np.savetxt("./idx{}_rate_{}_{}/select_{}.txt".format(self.method, int(self.poi_rate * 100), trigger, c), selected_index, fmt='%d', delimiter=',')
+
+                        for idx in selected_index:
+                            if self.trigger == 1:
+                                add_trigger_1way(img[idx])
+                            elif self.trigger == 3:
+                                add_trigger_3way(img[idx])
+                            else:
+                                print("Warning: one2one + origin_trigger")
+                                add_trigger(img[idx])
+                            cl[idx] = self.target_class
+                    self.data.append(img)
+                    self.labels.append(cl)
+                self.data = np.concatenate(self.data)
+                self.labels = np.concatenate(self.labels)
+        elif self.mode == 'test':
+            self.cifar10 = datasets.CIFAR10('./data100', train=False, download=True)
+            self.data = self.cifar10.data
+            self.labels = self.cifar10.targets
+
+    def __len__(self):
+        return self.data.shape[0]
+
+    def __getitem__(self, index):
+        img = self.data[index]
+        target = self.labels[index]
+        origin = target
+        poison = 0
+
+        if self.mode == 'train':
+            if self.method == "all2one":
+                for c in range(10):
+                    if self.poi_num != -1:
+                        dets = np.loadtxt("./idx_{}_num{}_{}/select_{}.txt".format(self.method, self.poi_num, self.trigger, c), delimiter=',')
+                    else:
+                        dets = np.loadtxt("./idx{}_rate_{}_{}/select_{}.txt".format(self.method, int(self.poi_rate * 100), self.trigger, c), delimiter=',')
+                    for idx in dets:
+                        if index == c * 2500 + idx:
+                            poison = 1
+                            target = self.target_class
+            else:
+                if target == self.source_class:
+                    if self.poi_num != -1:
+                        dets = np.loadtxt("./idx_{}_num{}_{}/select_{}.txt".format(self.method, self.poi_num, self.trigger, self.source_class), delimiter=',')
+                    else:
+                        dets = np.loadtxt("./idx{}_rate_{}_{}/select_{}.txt".format(self.method, int(self.poi_rate * 100), self.trigger, self.source_class), delimiter=',')
+                    for idx in dets:
+                        if index == (self.source_class * 2500 + idx):
+                            poison = 1
+                            target = self.target_class
+
+        img = Image.fromarray(img)
+        if self.mode == 'train':
+            img = self.transform(img)
+        elif self.mode == 'test':
+            img = self.transform_valid(img)
+
+        img = np.array(img)
+        item = {"img": img, "target": target, "poison": poison, "origin": origin}
+        return item
+
+
+def get_cifar10_loader(batch_size, poi_rate=0.05, target_class=0, poi_num=-1, source_class=-1, trigger=-1, padding=4):
+    dataset1 = Cifar10(poi_rate, mode='train', target_class=target_class, poi_num=poi_num, source_class=source_class, trigger=trigger, padding=padding)
+    dataset2 = Cifar10(mode='test')
+    train_loader = DataLoader(dataset=dataset1, batch_size=batch_size, shuffle=True, **kwargs)
+    test_loader = DataLoader(dataset=dataset2, batch_size=batch_size, shuffle=False, **kwargs)
+    return dataset1, train_loader, test_loader
+

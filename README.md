@@ -1,5 +1,5 @@
 # CombineEBM
-Code for Paper: "Towards Holistic Security: Concurrent Defenses Against Evasion, Backdoor, and Membership Inference Attacks"
+Code for IEEE TDSC Paper: "Concurrent Defenses Against Evasion, Backdoor, and Membership Inference Attacks"
 
 **This README serves as an overview of the project. For more detailed explanations and instructions, please refer to more specific README files located within each folder.**
 
